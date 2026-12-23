@@ -12,6 +12,10 @@ npm install
 npm start
 ```
 
+## Merge queue retries
+
+When GitHub removes a PR from the merge queue because CI failed or timed out, Dionisio tries to requeue it once for that commit. It rechecks approvals, QA, and mergeability first. Manual removals, merge conflicts, and other removal reasons do not trigger a retry.
+
 ## Docker
 
 ```sh
