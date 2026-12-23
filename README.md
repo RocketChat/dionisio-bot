@@ -12,6 +12,10 @@ npm install
 npm start
 ```
 
+## Rerun Dionisio QA
+
+Organization members can comment `/recheck` on an open pull request to rerun **Dionisio QA** on its latest commit. The 👍 reaction acknowledges the request. See the PR's Checks tab for the result.
+
 ## Docker
 
 ```sh

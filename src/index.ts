@@ -311,6 +311,22 @@ export = (app: Probot) => {
 			return;
 		}
 
+		if (command === 'recheck' && !args?.trim() && pr.data.state === 'open' && comment.user.type !== 'Bot') {
+			const { owner, repo } = context.repo();
+			const { head, number } = pr.data;
+			await runDionisioQACheckForRef(context.octokit, owner, repo, head.sha, head.ref, context.id, log, [{ number }], {
+				owner,
+				repo,
+				data: pr.data,
+			});
+			await context.octokit.reactions.createForIssueComment({
+				...context.issue(),
+				comment_id: comment.id,
+				content: '+1',
+			});
+			return;
+		}
+
 		/**
 		 * Gets the latest release of the repository
 		 * check if exists a branch with the latest version
