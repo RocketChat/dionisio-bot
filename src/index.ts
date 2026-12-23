@@ -21,7 +21,8 @@ import { enforceChangesetMilestone } from './checkChangesets';
 import { isExternalContributor } from './isExternalContributor';
 import { eventLogger, type Log } from './logger';
 import { errorIdLine, reportError } from './reportError';
-import { resolvePullRequestForHead } from './resolvePullRequest';
+import { resolvePullRequestForHead, type ResolvedPullRequest } from './resolvePullRequest';
+import { isFirstQueueRemoval } from './queueRetry';
 import { summarizeReviews } from './reviews';
 
 /** A pull request the caller already fetched, reused when it is the one we resolved to. */
@@ -311,22 +312,6 @@ export = (app: Probot) => {
 			return;
 		}
 
-		if (command === 'recheck' && !args?.trim() && pr.data.state === 'open' && comment.user.type !== 'Bot') {
-			const { owner, repo } = context.repo();
-			const { head, number } = pr.data;
-			await runDionisioQACheckForRef(context.octokit, owner, repo, head.sha, head.ref, context.id, log, [{ number }], {
-				owner,
-				repo,
-				data: pr.data,
-			});
-			await context.octokit.reactions.createForIssueComment({
-				...context.issue(),
-				comment_id: comment.id,
-				content: '+1',
-			});
-			return;
-		}
-
 		/**
 		 * Gets the latest release of the repository
 		 * check if exists a branch with the latest version
@@ -482,7 +467,12 @@ export = (app: Probot) => {
 		}
 	}
 
-	async function enqueuePrInMergeQueue(octokit: Context['octokit'], pullRequestNodeId: string, log: Log): Promise<string | null> {
+	async function enqueuePrInMergeQueue(
+		octokit: Context['octokit'],
+		pullRequestNodeId: string,
+		headSha: string,
+		log: Log,
+	): Promise<string | null> {
 		try {
 			await octokit.graphql(
 				`mutation EnqueuePullRequest($input: EnqueuePullRequestInput!) {
@@ -490,7 +480,7 @@ export = (app: Probot) => {
 						mergeQueueEntry { id }
 					}
 				}`,
-				{ input: { pullRequestId: pullRequestNodeId } },
+				{ input: { pullRequestId: pullRequestNodeId, expectedHeadOid: headSha } },
 			);
 			return null;
 		} catch (error: unknown) {
@@ -524,7 +514,7 @@ export = (app: Probot) => {
 		const { strategy } = choice;
 
 		if (strategy === 'queue') {
-			const error = await enqueuePrInMergeQueue(octokit, pr.nodeId, log);
+			const error = await enqueuePrInMergeQueue(octokit, pr.nodeId, pr.headSha, log);
 			if (error === null) {
 				log.info({ strategy }, 'pull request merge triggered');
 				return '🚀 Enqueued in merge queue';
@@ -665,8 +655,15 @@ export = (app: Probot) => {
 			return { kind: 'no-pr' };
 		}
 
-		const { number: prNumber, baseOwner, baseRepo } = resolvedPr;
+		return computePullRequestQA(octokit, resolvedPr, log, prefetched);
+	}
 
+	async function computePullRequestQA(
+		octokit: Context['octokit'],
+		{ number: prNumber, baseOwner, baseRepo }: ResolvedPullRequest,
+		log: Log,
+		prefetched?: PrefetchedPullRequest,
+	): Promise<QAComputation> {
 		const prParams = { owner: baseOwner, repo: baseRepo, pull_number: prNumber };
 		const alreadyFetched =
 			prefetched && prefetched.owner === baseOwner && prefetched.repo === baseRepo && prefetched.data.number === prNumber
@@ -858,6 +855,55 @@ export = (app: Probot) => {
 		await runDionisioQACheck(context);
 	});
 
+	function mergeDecisionFor(outcome: QAOutcome) {
+		return evaluateMergeDecision({
+			...outcome.pr,
+			readyToMerge: outcome.result.readyToMerge,
+			reviewsSatisfied: outcome.reviewsSatisfied,
+		});
+	}
+
+	app.on(['pull_request.dequeued'], async (context) => {
+		const { reason, pull_request: pr } = context.payload;
+		if ((reason !== 'CI_FAILURE' && reason !== 'CI_TIMEOUT') || pr.state !== 'open' || pr.draft || pr.merged) {
+			return;
+		}
+
+		const log = eventLogger(context);
+		const { owner: baseOwner, repo: baseRepo } = context.repo();
+		const { number, head, node_id: nodeId } = pr;
+		await run(String(number), async () => {
+			try {
+				if (!(await isFirstQueueRemoval(context.octokit, nodeId, head.sha, reason))) {
+					log.debug({ reason }, 'skipping stale or repeated queue removal');
+					return;
+				}
+
+				const computation = await computePullRequestQA(context.octokit, { number, baseOwner, baseRepo }, log);
+				if (computation.kind !== 'ok') {
+					return;
+				}
+				const { outcome } = computation;
+				if (outcome.pr.headSha !== head.sha || outcome.pr.baseRef !== pr.base.ref) {
+					return;
+				}
+				const decision = mergeDecisionFor(outcome);
+				if (!decision.merge) {
+					log.info({ reason: decision.reason }, 'queue retry skipped');
+					return;
+				}
+
+				// A dequeue can only retry the queue, never fall back to another merge strategy.
+				const error = await enqueuePrInMergeQueue(context.octokit, nodeId, head.sha, log);
+				if (error === null) {
+					log.info({ reason, headSha: head.sha }, 'requeued pull request');
+				}
+			} catch (error) {
+				log.error({ err: error, reason, headSha: head.sha }, 'could not verify queue retry eligibility');
+			}
+		});
+	});
+
 	app.on(['check_suite.completed'], async (context) => {
 		if (context.payload.check_suite.conclusion !== 'success') {
 			return;
@@ -890,15 +936,7 @@ export = (app: Probot) => {
 		}
 
 		const { outcome } = computation;
-		const decision = evaluateMergeDecision({
-			state: outcome.pr.state,
-			draft: outcome.pr.draft,
-			merged: outcome.pr.merged,
-			mergeable: outcome.pr.mergeable,
-			mergeableState: outcome.pr.mergeableState,
-			readyToMerge: outcome.result.readyToMerge,
-			reviewsSatisfied: outcome.reviewsSatisfied,
-		});
+		const decision = mergeDecisionFor(outcome);
 
 		if (!decision.merge) {
 			log.info(

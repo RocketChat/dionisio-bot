@@ -12,9 +12,9 @@ npm install
 npm start
 ```
 
-## Rerun Dionisio QA
+## Merge queue retries
 
-Organization members can comment `/recheck` on an open pull request to rerun **Dionisio QA** on its latest commit. The 👍 reaction acknowledges the request. See the PR's Checks tab for the result.
+When GitHub removes a PR from the merge queue because CI failed or timed out, Dionisio tries to requeue it once for that commit. It rechecks approvals, QA, and mergeability first. Manual removals, merge conflicts, and other removal reasons do not trigger a retry.
 
 ## Docker
 
